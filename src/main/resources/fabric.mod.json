@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "autoglass",
+  "version": "${version}",
+  "name": "AutoGlass Villager Trader",
+  "description": "Automates buying Glass from /shop, crafting Glass Panes, trading with a Cartographer Villager for Emeralds, crafting Emerald Blocks, and depositing them into a nearby Chest.",
+  "authors": [
+    "Custom Mod"
+  ],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.autoglass.AutoGlassClientMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
