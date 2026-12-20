@@ -6,12 +6,17 @@ import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.ingame.CraftingScreen;
 import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
 import net.minecraft.client.gui.screen.ingame.MerchantScreen;
+import net.minecraft.client.gui.screen.recipebook.RecipeResultCollection;
 import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.recipebook.ClientRecipeBook;
 import net.minecraft.entity.passive.VillagerEntity;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.network.packet.c2s.play.SelectMerchantTradeC2SPacket;
+import net.minecraft.recipe.NetworkRecipeId;
+import net.minecraft.recipe.RecipeDisplayEntry;
+import net.minecraft.recipe.display.SlotDisplayContexts;
 import net.minecraft.screen.CraftingScreenHandler;
 import net.minecraft.screen.GenericContainerScreenHandler;
 import net.minecraft.screen.MerchantScreenHandler;
@@ -20,6 +25,7 @@ import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
 import net.minecraft.util.Formatting;
 import net.minecraft.util.Hand;
+import net.minecraft.util.context.ContextParameterMap;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
@@ -45,13 +51,14 @@ public class AutoGlassController {
         WAIT_BLOCKS_MENU,
         WAIT_BUYING_GLASS,
 
-        // Crafting Table: Glass -> Glass Panes OR Emeralds -> Emerald Blocks
+        // Fast Crafting Table: Recipe Book Shift+Click -> Shift+Left-Click Output
         CLOSE_BEFORE_CRAFT,
         OPEN_CRAFTING_TABLE,
         WAIT_CRAFTING_SCREEN,
         CRAFT_STEP,
+        CRAFT_TAKE_OUTPUT,
 
-        // Villager Trade: Glass Pane -> Emerald
+        // Rapid Villager Trade: Select (Space) -> Shift+Left-Click Output (repeat rapidly)
         CLOSE_BEFORE_VILLAGER,
         OPEN_VILLAGER,
         WAIT_VILLAGER_SCREEN,
@@ -73,11 +80,14 @@ public class AutoGlassController {
 
     private record QueuedClick(int slotId, int button, SlotActionType actionType) {}
 
-    // Safe human-like delay between GUI clicks (4 ticks = 0.2s)
-    private static final int CLICK_DELAY_TICKS = 4;
+    // Shop GUI click delay (3 ticks = 150ms, safe for shop plugins)
+    private static final int SHOP_CLICK_DELAY_TICKS = 3;
+    // Ultra-fast Crafting Book & Villager trade delays (1-2 ticks)
+    private static final int FAST_CRAFT_DELAY_TICKS = 2;
+    private static final int FAST_TRADE_DELAY_TICKS = 1;
     private static final int WAIT_TIMEOUT_TICKS = 60;
 
-    // Target Glass to buy per restock (192 = 3 stacks -> crafts 512 Glass Panes = 8 stacks, leaving plenty of room)
+    // Target Glass to buy per restock (192 = 3 stacks -> 512 Glass Panes = 8 stacks)
     private static final int TARGET_GLASS_STOCK = 192;
     // Compress Emeralds into Emerald Blocks once we reach 3 stacks (192 Emeralds)
     private static final int EMERALD_COMPRESS_THRESHOLD = 192;
@@ -91,7 +101,7 @@ public class AutoGlassController {
     private int villagerRestockWaitTicks = 0;
     private int selectedTradeIndex = -1;
 
-    private final Deque<QueuedClick> craftQueue = new ArrayDeque<>();
+    private final Deque<QueuedClick> fallbackCraftQueue = new ArrayDeque<>();
 
     public boolean isRunning() {
         return running;
@@ -100,12 +110,12 @@ public class AutoGlassController {
     public void start(MinecraftClient client) {
         running = true;
         state = State.DECIDE_NEXT;
-        cooldownTicks = 2;
+        cooldownTicks = 1;
         stateTicks = 0;
         villagerRestockWaitTicks = 0;
         selectedTradeIndex = -1;
-        craftQueue.clear();
-        sendChat(client, "[AutoGlass] ON - Loop started (Press Numpad 9 to stop).", Formatting.GREEN);
+        fallbackCraftQueue.clear();
+        sendChat(client, "[AutoGlass] ON (Fast Mode) - Press Numpad 9 to stop.", Formatting.GREEN);
     }
 
     public void stop(MinecraftClient client, boolean notify) {
@@ -114,7 +124,7 @@ public class AutoGlassController {
         cooldownTicks = 0;
         stateTicks = 0;
         villagerRestockWaitTicks = 0;
-        craftQueue.clear();
+        fallbackCraftQueue.clear();
         if (client.player != null && client.currentScreen != null) {
             client.player.closeHandledScreen();
         }
@@ -155,43 +165,44 @@ public class AutoGlassController {
                     player.closeHandledScreen();
                 }
                 sendShopCommand(client);
-                transition(State.WAIT_SHOP_MENU, 8);
+                transition(State.WAIT_SHOP_MENU, 6);
             }
             case WAIT_SHOP_MENU -> handleShopMenu(client);
             case WAIT_BLOCKS_MENU -> handleBlocksMenu(client);
             case WAIT_BUYING_GLASS -> handleBuyingGlass(client, player);
 
-            // ---- CRAFTING TABLE ----
+            // ---- FAST CRAFTING TABLE ----
             case CLOSE_BEFORE_CRAFT -> {
                 if (client.currentScreen != null) {
                     player.closeHandledScreen();
                 }
-                transition(State.OPEN_CRAFTING_TABLE, 5);
+                transition(State.OPEN_CRAFTING_TABLE, 3);
             }
             case OPEN_CRAFTING_TABLE -> handleOpenCraftingTable(client, player);
             case WAIT_CRAFTING_SCREEN -> {
                 if (client.currentScreen instanceof CraftingScreen && player.currentScreenHandler instanceof CraftingScreenHandler) {
-                    craftQueue.clear();
-                    transition(State.CRAFT_STEP, 3);
+                    fallbackCraftQueue.clear();
+                    transition(State.CRAFT_STEP, 2);
                 } else if (stateTicks > WAIT_TIMEOUT_TICKS) {
-                    transition(State.OPEN_CRAFTING_TABLE, 5);
+                    transition(State.OPEN_CRAFTING_TABLE, 4);
                 }
             }
             case CRAFT_STEP -> handleCraftStep(client, player);
+            case CRAFT_TAKE_OUTPUT -> handleCraftTakeOutput(client, player);
 
-            // ---- VILLAGER ----
+            // ---- RAPID VILLAGER TRADING ----
             case CLOSE_BEFORE_VILLAGER -> {
                 if (client.currentScreen != null) {
                     player.closeHandledScreen();
                 }
-                transition(State.OPEN_VILLAGER, 5);
+                transition(State.OPEN_VILLAGER, 3);
             }
             case OPEN_VILLAGER -> handleOpenVillager(client, player);
             case WAIT_VILLAGER_SCREEN -> {
                 if (client.currentScreen instanceof MerchantScreen && player.currentScreenHandler instanceof MerchantScreenHandler) {
-                    transition(State.VILLAGER_SELECT_TRADE, 4);
+                    transition(State.VILLAGER_SELECT_TRADE, 2);
                 } else if (stateTicks > WAIT_TIMEOUT_TICKS) {
-                    transition(State.DECIDE_NEXT, 5);
+                    transition(State.DECIDE_NEXT, 4);
                 }
             }
             case VILLAGER_SELECT_TRADE -> handleVillagerSelectTrade(client, player);
@@ -202,14 +213,14 @@ public class AutoGlassController {
                 if (client.currentScreen != null) {
                     player.closeHandledScreen();
                 }
-                transition(State.OPEN_CHEST, 5);
+                transition(State.OPEN_CHEST, 3);
             }
             case OPEN_CHEST -> handleOpenChest(client, player);
             case WAIT_CHEST_SCREEN -> {
                 if (client.currentScreen instanceof GenericContainerScreen && player.currentScreenHandler instanceof GenericContainerScreenHandler) {
-                    transition(State.DEPOSIT_CHEST_STEP, 4);
+                    transition(State.DEPOSIT_CHEST_STEP, 3);
                 } else if (stateTicks > WAIT_TIMEOUT_TICKS) {
-                    transition(State.OPEN_CHEST, 5);
+                    transition(State.OPEN_CHEST, 4);
                 }
             }
             case DEPOSIT_CHEST_STEP -> handleDepositChest(client, player);
@@ -218,7 +229,7 @@ public class AutoGlassController {
                 if (villager != null) {
                     lookAt(player, villager.getEyePos());
                 }
-                transition(State.DECIDE_NEXT, 4);
+                transition(State.DECIDE_NEXT, 3);
             }
 
             default -> state = State.DECIDE_NEXT;
@@ -232,56 +243,55 @@ public class AutoGlassController {
         int emeraldBlocks = countInventoryItem(player, Items.EMERALD_BLOCK);
         int empty = countEmptySlots(player);
 
-        // 1. If we already crafted Emerald Blocks, deposit them in the left chest first
+        // 1. Deposit crafted Emerald Blocks into the left single chest
         if (emeraldBlocks > 0 && (emeralds < 9 || empty <= 2)) {
-            transition(State.CLOSE_BEFORE_CHEST, 2);
+            transition(State.CLOSE_BEFORE_CHEST, 1);
             return;
         }
 
-        // 2. If we have 3+ stacks of Emeralds (or inventory is getting full with emeralds), craft Emerald Blocks
+        // 2. Compress Emeralds into Emerald Blocks once we have 3+ stacks (192+)
         if (emeralds >= EMERALD_COMPRESS_THRESHOLD || (emeralds >= 9 && empty <= 3)) {
             craftMode = CraftMode.EMERALD_BLOCKS;
-            transition(State.CLOSE_BEFORE_CRAFT, 2);
+            transition(State.CLOSE_BEFORE_CRAFT, 1);
             return;
         }
 
-        // 3. If we have Glass Panes and the villager is ready, trade them for Emeralds
+        // 3. Trade Glass Panes with Cartographer Villager
         if (panes >= 16 && villagerRestockWaitTicks == 0) {
-            transition(State.CLOSE_BEFORE_VILLAGER, 2);
+            transition(State.CLOSE_BEFORE_VILLAGER, 1);
             return;
         }
 
-        // 4. If we have Glass and free space, craft Glass Panes
+        // 4. Craft Glass -> Glass Panes
         if (glass >= 6 && empty >= 3) {
             craftMode = CraftMode.GLASS_PANES;
-            transition(State.CLOSE_BEFORE_CRAFT, 2);
+            transition(State.CLOSE_BEFORE_CRAFT, 1);
             return;
         }
 
-        // 5. If we need Glass and have free space, buy Glass from /shop
+        // 5. Buy Glass from /shop
         if (glass < 6 && panes < 16 && empty >= 4) {
-            transition(State.OPEN_SHOP, 2);
+            transition(State.OPEN_SHOP, 1);
             return;
         }
 
-        // 6. If waiting on villager restock, deposit any leftover emerald blocks or wait gently
+        // 6. If waiting on villager restock, compress any leftover emeralds & deposit
         if (villagerRestockWaitTicks > 0) {
             if (emeralds >= 9) {
                 craftMode = CraftMode.EMERALD_BLOCKS;
-                transition(State.CLOSE_BEFORE_CRAFT, 2);
+                transition(State.CLOSE_BEFORE_CRAFT, 1);
                 return;
             }
             if (emeraldBlocks > 0) {
-                transition(State.CLOSE_BEFORE_CHEST, 2);
+                transition(State.CLOSE_BEFORE_CHEST, 1);
                 return;
             }
             cooldownTicks = 10;
             return;
         }
 
-        // Fallback: try trading remaining panes if any (>= 1)
         if (panes > 0) {
-            transition(State.CLOSE_BEFORE_VILLAGER, 2);
+            transition(State.CLOSE_BEFORE_VILLAGER, 1);
             return;
         }
 
@@ -294,22 +304,19 @@ public class AutoGlassController {
         GenericContainerScreenHandler handler = getContainerWithTitle(client, "shop menu");
         if (handler == null) {
             if (stateTicks > WAIT_TIMEOUT_TICKS) {
-                transition(State.OPEN_SHOP, 5);
+                transition(State.OPEN_SHOP, 4);
             }
             return;
         }
-        // Blocks category = Oak Log (slot 16)
         int blocksSlot = findContainerSlotByNameOrItem(handler, "blocks", Items.OAK_LOG, 16);
         click(client, handler, blocksSlot, 0, SlotActionType.PICKUP);
-        transition(State.WAIT_BLOCKS_MENU, CLICK_DELAY_TICKS + 2);
+        transition(State.WAIT_BLOCKS_MENU, SHOP_CLICK_DELAY_TICKS + 1);
     }
 
     private void handleBlocksMenu(MinecraftClient client) {
-        // Note: on this server the Blocks page title shows "Could not get displayname."
-        // So we detect it by checking for a GenericContainerScreen containing Glass (slot 21) and NOT "shop menu"/"buying"
         if (!(client.currentScreen instanceof GenericContainerScreen containerScreen)) {
             if (stateTicks > WAIT_TIMEOUT_TICKS) {
-                transition(State.OPEN_SHOP, 5);
+                transition(State.OPEN_SHOP, 4);
             }
             return;
         }
@@ -330,20 +337,20 @@ public class AutoGlassController {
         int glassSlot = findContainerSlotByItem(handler, Items.GLASS, -1);
         if (glassSlot == -1) {
             if (stateTicks > WAIT_TIMEOUT_TICKS) {
-                transition(State.OPEN_SHOP, 5);
+                transition(State.OPEN_SHOP, 4);
             }
             return;
         }
 
         click(client, handler, glassSlot, 0, SlotActionType.PICKUP);
-        transition(State.WAIT_BUYING_GLASS, CLICK_DELAY_TICKS + 2);
+        transition(State.WAIT_BUYING_GLASS, SHOP_CLICK_DELAY_TICKS + 1);
     }
 
     private void handleBuyingGlass(MinecraftClient client, ClientPlayerEntity player) {
         GenericContainerScreenHandler handler = getContainerWithTitle(client, "buying");
         if (handler == null) {
             if (stateTicks > WAIT_TIMEOUT_TICKS) {
-                transition(State.DECIDE_NEXT, 5);
+                transition(State.DECIDE_NEXT, 4);
             }
             return;
         }
@@ -351,34 +358,30 @@ public class AutoGlassController {
         int currentGlassInInv = countInventoryItem(player, Items.GLASS);
         int empty = countEmptySlots(player);
 
-        // Stop buying once we have ~3 stacks of Glass (or inventory is filling up)
         if (currentGlassInInv >= TARGET_GLASS_STOCK || empty <= 10) {
             player.closeHandledScreen();
             craftMode = CraftMode.GLASS_PANES;
-            transition(State.OPEN_CRAFTING_TABLE, 5);
+            transition(State.OPEN_CRAFTING_TABLE, 3);
             return;
         }
 
-        // Check selected quantity in center Glass slot (slot 22)
         int centerGlassSlot = findContainerSlotByItem(handler, Items.GLASS, 22);
         int selectedQty = handler.getSlot(centerGlassSlot).getStack().getCount();
 
         if (selectedQty < 32) {
-            // Click "+32" Light Blue Stained Glass Pane (slot 25) to bump quantity from 1 -> 33
             int plus32Slot = findPlus32Slot(handler, 25);
             click(client, handler, plus32Slot, 0, SlotActionType.PICKUP);
-            cooldownTicks = CLICK_DELAY_TICKS + 1;
+            cooldownTicks = SHOP_CLICK_DELAY_TICKS;
             return;
         }
 
-        // Click Paper ("Click to purchase", slot 13) to buy 33 Glass
         int purchaseSlot = findContainerSlotByItem(handler, Items.PAPER, 13);
         click(client, handler, purchaseSlot, 0, SlotActionType.PICKUP);
-        cooldownTicks = CLICK_DELAY_TICKS + 2;
+        cooldownTicks = SHOP_CLICK_DELAY_TICKS;
         stateTicks = 0;
     }
 
-    // ==================== CRAFTING TABLE ====================
+    // ==================== FAST CRAFTING (RECIPE BOOK SHIFT+CLICK) ====================
 
     private void handleOpenCraftingTable(MinecraftClient client, ClientPlayerEntity player) {
         BlockPos found = findNearbyBlock(client, player, Blocks.CRAFTING_TABLE, 4, false);
@@ -386,7 +389,7 @@ public class AutoGlassController {
             lookAt(player, Vec3d.ofCenter(found));
             BlockHitResult hit = new BlockHitResult(Vec3d.ofCenter(found), Direction.UP, found, false);
             client.interactionManager.interactBlock(player, Hand.MAIN_HAND, hit);
-            transition(State.WAIT_CRAFTING_SCREEN, 6);
+            transition(State.WAIT_CRAFTING_SCREEN, 4);
         } else {
             sendChat(client, "[AutoGlass] Crafting Table not found nearby! Stopping.", Formatting.RED);
             stop(client, false);
@@ -395,14 +398,15 @@ public class AutoGlassController {
 
     private void handleCraftStep(MinecraftClient client, ClientPlayerEntity player) {
         if (!(player.currentScreenHandler instanceof CraftingScreenHandler handler)) {
-            transition(State.OPEN_CRAFTING_TABLE, 5);
+            transition(State.OPEN_CRAFTING_TABLE, 4);
             return;
         }
 
-        if (!craftQueue.isEmpty()) {
-            QueuedClick next = craftQueue.poll();
+        // If manual fallback queue has pending clicks, execute them quickly
+        if (!fallbackCraftQueue.isEmpty()) {
+            QueuedClick next = fallbackCraftQueue.poll();
             click(client, handler, next.slotId, next.button, next.actionType);
-            cooldownTicks = CLICK_DELAY_TICKS;
+            cooldownTicks = FAST_CRAFT_DELAY_TICKS;
             return;
         }
 
@@ -411,16 +415,16 @@ public class AutoGlassController {
             int emptySlot = findEmptyCraftingInvSlot(handler);
             if (emptySlot != -1) {
                 click(client, handler, emptySlot, 0, SlotActionType.PICKUP);
-                cooldownTicks = CLICK_DELAY_TICKS;
+                cooldownTicks = FAST_CRAFT_DELAY_TICKS;
                 return;
             }
         }
 
-        // Clear any leftover items from 3x3 crafting grid (slots 1..9)
+        // Clear any leftover items in 3x3 crafting grid (slots 1..9)
         for (int i = 1; i <= 9; i++) {
             if (!handler.getSlot(i).getStack().isEmpty()) {
                 click(client, handler, i, 0, SlotActionType.QUICK_MOVE);
-                cooldownTicks = CLICK_DELAY_TICKS;
+                cooldownTicks = FAST_CRAFT_DELAY_TICKS;
                 return;
             }
         }
@@ -430,115 +434,107 @@ public class AutoGlassController {
             int empty = countEmptyCraftingInvSlots(handler);
 
             if (glass < 6 || empty <= 2) {
-                transition(State.CLOSE_BEFORE_VILLAGER, 3);
+                transition(State.CLOSE_BEFORE_VILLAGER, 2);
                 return;
             }
 
-            if (queueGlassPanesRecipe(handler)) {
-                craftQueue.add(new QueuedClick(0, 0, SlotActionType.QUICK_MOVE));
+            // FAST METHOD: Shift+Click Glass Pane in the Recipe Book (fills all 6 slots evenly in 1 packet!)
+            NetworkRecipeId recipeId = findRecipeIdForOutput(client, player, Items.GLASS_PANE);
+            if (recipeId != null) {
+                client.interactionManager.clickRecipe(handler.syncId, recipeId, true);
+                transition(State.CRAFT_TAKE_OUTPUT, FAST_CRAFT_DELAY_TICKS);
+                return;
+            }
+
+            // Fallback (only if recipe isn't unlocked in Recipe Book yet -> crafts once to unlock it!)
+            if (queueManualGlassPanes(handler)) {
+                fallbackCraftQueue.add(new QueuedClick(0, 0, SlotActionType.QUICK_MOVE));
                 cooldownTicks = 1;
                 return;
             }
-            transition(State.CLOSE_BEFORE_VILLAGER, 3);
+            transition(State.CLOSE_BEFORE_VILLAGER, 2);
         } else {
             // EMERALD_BLOCKS mode
             int emeralds = countCraftingInvItem(handler, Items.EMERALD);
             if (emeralds < 9) {
-                transition(State.CLOSE_BEFORE_CHEST, 3);
+                transition(State.CLOSE_BEFORE_CHEST, 2);
                 return;
             }
 
-            if (queueEmeraldBlocksRecipe(handler)) {
-                craftQueue.add(new QueuedClick(0, 0, SlotActionType.QUICK_MOVE));
+            // FAST METHOD: Shift+Click Emerald Block in the Recipe Book (fills all 9 slots evenly in 1 packet!)
+            NetworkRecipeId recipeId = findRecipeIdForOutput(client, player, Items.EMERALD_BLOCK);
+            if (recipeId != null) {
+                client.interactionManager.clickRecipe(handler.syncId, recipeId, true);
+                transition(State.CRAFT_TAKE_OUTPUT, FAST_CRAFT_DELAY_TICKS);
+                return;
+            }
+
+            // Fallback (only if recipe isn't unlocked yet -> crafts once to unlock it!)
+            if (queueManualEmeraldBlocks(handler)) {
+                fallbackCraftQueue.add(new QueuedClick(0, 0, SlotActionType.QUICK_MOVE));
                 cooldownTicks = 1;
                 return;
             }
-            transition(State.CLOSE_BEFORE_CHEST, 3);
+            transition(State.CLOSE_BEFORE_CHEST, 2);
         }
     }
 
-    /**
-     * Places Glass into slots 1, 2, 3, 4, 5, 6 (2x3 Glass Pane recipe) using fast split.
-     */
-    private boolean queueGlassPanesRecipe(CraftingScreenHandler handler) {
+    private void handleCraftTakeOutput(MinecraftClient client, ClientPlayerEntity player) {
+        if (!(player.currentScreenHandler instanceof CraftingScreenHandler handler)) {
+            transition(State.OPEN_CRAFTING_TABLE, 4);
+            return;
+        }
+
+        // Shift + Left Click on the crafting output slot (slot 0) to craft everything at once!
+        click(client, handler, 0, 0, SlotActionType.QUICK_MOVE);
+        transition(State.CRAFT_STEP, FAST_CRAFT_DELAY_TICKS);
+    }
+
+    private NetworkRecipeId findRecipeIdForOutput(MinecraftClient client, ClientPlayerEntity player, Item outputItem) {
+        if (client.world == null) return null;
+        ClientRecipeBook recipeBook = player.getRecipeBook();
+        ContextParameterMap context = SlotDisplayContexts.createParameters(client.world);
+        for (RecipeResultCollection collection : recipeBook.getOrderedResults()) {
+            for (RecipeDisplayEntry entry : collection.getAllRecipes()) {
+                for (ItemStack stack : entry.getStacks(context)) {
+                    if (stack.isOf(outputItem)) {
+                        return entry.id();
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean queueManualGlassPanes(CraftingScreenHandler handler) {
         int invSlot = findLargestCraftingInvSlot(handler, Items.GLASS, 6);
         if (invSlot == -1) return false;
-
         int count = handler.getSlot(invSlot).getStack().getCount();
-        if (count >= 12) {
-            // Fast split across 6 slots (e.g., 64 -> 8,16,8, 8,16,8 -> crafts 128 Glass Panes at once!)
-            craftQueue.add(new QueuedClick(invSlot, 0, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(1, 0, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(1, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(4, 0, SlotActionType.PICKUP));
-
-            craftQueue.add(new QueuedClick(1, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(2, 0, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(1, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(3, 0, SlotActionType.PICKUP));
-
-            craftQueue.add(new QueuedClick(4, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(5, 0, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(4, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(6, 0, SlotActionType.PICKUP));
-        } else {
-            // Small stack (6..11): place 1 in each of slots 1..6
-            craftQueue.add(new QueuedClick(invSlot, 0, SlotActionType.PICKUP));
-            for (int s = 1; s <= 6; s++) {
-                craftQueue.add(new QueuedClick(s, 1, SlotActionType.PICKUP));
-            }
-            if (count > 6) {
-                craftQueue.add(new QueuedClick(invSlot, 0, SlotActionType.PICKUP));
-            }
+        fallbackCraftQueue.add(new QueuedClick(invSlot, 0, SlotActionType.PICKUP));
+        for (int s = 1; s <= 6; s++) {
+            fallbackCraftQueue.add(new QueuedClick(s, 1, SlotActionType.PICKUP));
+        }
+        if (count > 6) {
+            fallbackCraftQueue.add(new QueuedClick(invSlot, 0, SlotActionType.PICKUP));
         }
         return true;
     }
 
-    /**
-     * Places Emeralds into all 9 slots (1..9) for Emerald Blocks using fast split.
-     */
-    private boolean queueEmeraldBlocksRecipe(CraftingScreenHandler handler) {
+    private boolean queueManualEmeraldBlocks(CraftingScreenHandler handler) {
         int invSlot = findLargestCraftingInvSlot(handler, Items.EMERALD, 9);
         if (invSlot == -1) return false;
-
         int count = handler.getSlot(invSlot).getStack().getCount();
-        if (count >= 18) {
-            // Fast split across 9 slots (64 -> min 4 per slot -> crafts 4 Emerald Blocks per batch)
-            craftQueue.add(new QueuedClick(invSlot, 0, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(1, 0, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(1, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(4, 0, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(1, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(7, 0, SlotActionType.PICKUP));
-
-            craftQueue.add(new QueuedClick(1, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(2, 0, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(1, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(3, 0, SlotActionType.PICKUP));
-
-            craftQueue.add(new QueuedClick(4, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(5, 0, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(4, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(6, 0, SlotActionType.PICKUP));
-
-            craftQueue.add(new QueuedClick(7, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(8, 0, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(7, 1, SlotActionType.PICKUP));
-            craftQueue.add(new QueuedClick(9, 0, SlotActionType.PICKUP));
-        } else {
-            // Small stack (9..17): place 1 in each of slots 1..9
-            craftQueue.add(new QueuedClick(invSlot, 0, SlotActionType.PICKUP));
-            for (int s = 1; s <= 9; s++) {
-                craftQueue.add(new QueuedClick(s, 1, SlotActionType.PICKUP));
-            }
-            if (count > 9) {
-                craftQueue.add(new QueuedClick(invSlot, 0, SlotActionType.PICKUP));
-            }
+        fallbackCraftQueue.add(new QueuedClick(invSlot, 0, SlotActionType.PICKUP));
+        for (int s = 1; s <= 9; s++) {
+            fallbackCraftQueue.add(new QueuedClick(s, 1, SlotActionType.PICKUP));
+        }
+        if (count > 9) {
+            fallbackCraftQueue.add(new QueuedClick(invSlot, 0, SlotActionType.PICKUP));
         }
         return true;
     }
 
-    // ==================== VILLAGER TRADING ====================
+    // ==================== RAPID VILLAGER TRADING (SPACE + SHIFT-CLICK LOOP) ====================
 
     private void handleOpenVillager(MinecraftClient client, ClientPlayerEntity player) {
         VillagerEntity villager = findNearbyVillager(client, player, 5.0);
@@ -549,12 +545,12 @@ public class AutoGlassController {
         }
         lookAt(player, villager.getEyePos());
         client.interactionManager.interactEntity(player, villager, Hand.MAIN_HAND);
-        transition(State.WAIT_VILLAGER_SCREEN, 6);
+        transition(State.WAIT_VILLAGER_SCREEN, 4);
     }
 
     private void handleVillagerSelectTrade(MinecraftClient client, ClientPlayerEntity player) {
         if (!(player.currentScreenHandler instanceof MerchantScreenHandler handler)) {
-            transition(State.DECIDE_NEXT, 4);
+            transition(State.DECIDE_NEXT, 2);
             return;
         }
 
@@ -562,7 +558,7 @@ public class AutoGlassController {
         if (offers.isEmpty()) {
             if (stateTicks > WAIT_TIMEOUT_TICKS) {
                 player.closeHandledScreen();
-                transition(State.DECIDE_NEXT, 5);
+                transition(State.DECIDE_NEXT, 4);
             }
             return;
         }
@@ -584,10 +580,9 @@ public class AutoGlassController {
 
         TradeOffer offer = offers.get(glassPaneOfferIdx);
         if (offer.isDisabled()) {
-            // Villager out of stock -> close and wait 3 seconds for restock
             player.closeHandledScreen();
             villagerRestockWaitTicks = 60;
-            transition(State.DECIDE_NEXT, 5);
+            transition(State.DECIDE_NEXT, 3);
             return;
         }
 
@@ -597,10 +592,11 @@ public class AutoGlassController {
 
         if (panes < cost || empty == 0) {
             player.closeHandledScreen();
-            transition(State.DECIDE_NEXT, 4);
+            transition(State.DECIDE_NEXT, 2);
             return;
         }
 
+        // Same instant autofill as Shift+Space in the Villager trade screen (loads full stack of Glass Panes)
         selectedTradeIndex = glassPaneOfferIdx;
         handler.setRecipeIndex(selectedTradeIndex);
         handler.switchTo(selectedTradeIndex);
@@ -608,26 +604,25 @@ public class AutoGlassController {
             client.getNetworkHandler().sendPacket(new SelectMerchantTradeC2SPacket(selectedTradeIndex));
         }
 
-        transition(State.VILLAGER_TAKE_OUTPUT, CLICK_DELAY_TICKS);
+        transition(State.VILLAGER_TAKE_OUTPUT, FAST_TRADE_DELAY_TICKS);
     }
 
     private void handleVillagerTakeOutput(MinecraftClient client, ClientPlayerEntity player) {
         if (!(player.currentScreenHandler instanceof MerchantScreenHandler handler)) {
-            transition(State.DECIDE_NEXT, 4);
+            transition(State.DECIDE_NEXT, 2);
             return;
         }
 
-        // Shift + Left Click output slot (slot 2) to trade as many Glass Panes as possible
+        // Shift + Left Click on output slot (slot 2) to instantly collect all Emeralds for that stack
         click(client, handler, 2, 0, SlotActionType.QUICK_MOVE);
 
-        // Re-check if we can trade again or need to move on
-        transition(State.VILLAGER_SELECT_TRADE, CLICK_DELAY_TICKS + 1);
+        // Immediately loop back to autofill the next stack (Space -> Shift+Left-Click rapid cycle)
+        transition(State.VILLAGER_SELECT_TRADE, FAST_TRADE_DELAY_TICKS);
     }
 
     // ==================== CHEST DEPOSIT ====================
 
     private void handleOpenChest(MinecraftClient client, ClientPlayerEntity player) {
-        // Prefer the lower/closest single chest next to the Crafting Table (on the left)
         BlockPos chestPos = findNearbyBlock(client, player, Blocks.CHEST, 4, true);
         if (chestPos == null) {
             sendChat(client, "[AutoGlass] Chest not found nearby! Place a Chest on your left.", Formatting.RED);
@@ -637,18 +632,17 @@ public class AutoGlassController {
         lookAt(player, Vec3d.ofCenter(chestPos));
         BlockHitResult hit = new BlockHitResult(Vec3d.ofCenter(chestPos), Direction.EAST, chestPos, false);
         client.interactionManager.interactBlock(player, Hand.MAIN_HAND, hit);
-        transition(State.WAIT_CHEST_SCREEN, 6);
+        transition(State.WAIT_CHEST_SCREEN, 4);
     }
 
     private void handleDepositChest(MinecraftClient client, ClientPlayerEntity player) {
         if (!(player.currentScreenHandler instanceof GenericContainerScreenHandler handler)) {
-            transition(State.OPEN_CHEST, 5);
+            transition(State.OPEN_CHEST, 4);
             return;
         }
 
         int containerSize = handler.getRows() * 9;
 
-        // Check if chest has room for Emerald Blocks
         boolean hasRoom = false;
         for (int i = 0; i < containerSize; i++) {
             ItemStack st = handler.getSlot(i).getStack();
@@ -664,18 +658,16 @@ public class AutoGlassController {
             return;
         }
 
-        // Shift + Left Click every Emerald Block stack from player inventory into the Chest
         for (int i = containerSize; i < containerSize + 36; i++) {
             if (handler.getSlot(i).getStack().isOf(Items.EMERALD_BLOCK)) {
                 click(client, handler, i, 0, SlotActionType.QUICK_MOVE);
-                cooldownTicks = CLICK_DELAY_TICKS;
+                cooldownTicks = FAST_CRAFT_DELAY_TICKS;
                 return;
             }
         }
 
-        // All Emerald Blocks deposited! Close chest and look back at Villager
         player.closeHandledScreen();
-        transition(State.FACE_VILLAGER_AFTER_CHEST, 5);
+        transition(State.FACE_VILLAGER_AFTER_CHEST, 3);
     }
 
     // ==================== HELPERS ====================
@@ -780,7 +772,6 @@ public class AutoGlassController {
                     BlockPos pos = origin.add(dx, dy, dz);
                     if (client.world.getBlockState(pos).isOf(block)) {
                         double distSq = pos.getSquaredDistance(origin);
-                        // When two chests are stacked (like in the screenshot), prefer the lower chest
                         double score = preferLowerY ? (distSq + Math.max(0, dy) * 10.0) : distSq;
                         if (score < bestScore) {
                             bestScore = score;
